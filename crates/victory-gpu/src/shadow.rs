@@ -102,6 +102,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// A copy of one view's own bytes ([`exact`]): its buffer goes back to
+    /// [`EXACT_SPARE`] when the copy is let go and nothing else holds it.
+    exact: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2657,6 +2660,9 @@ impl Drop for Shadow {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
         }
+        if self.exact {
+            spare_exact(&self.buffer, self.data);
+        }
     }
 }
 
@@ -3220,6 +3226,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            exact: false,
         }
     }
 
@@ -5641,8 +5648,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
 
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last frame line: askings for such copies, copies made with a
+/// new buffer, and copies made with a spare one ([`EXACT_SPARE`]).
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5671,31 +5679,118 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
+    // The copies let go here go back to the spares only once the map's
+    // lock is given up (their drop takes the spares' lock).
+    let mut gone = Vec::new();
+    {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        if map.len() >= MANY {
+            // Held by the map alone (no list), its buffer by the copy alone (no
+            // slot shows it), and not asked for lately.
+            map.retain(|_, (shadow, used)| {
+                let keep =
+                    Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now;
+                if !keep {
+                    gone.push(shadow.clone());
+                }
+                keep
+            });
+        }
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    drop(gone);
+    // Made, or taken from the spares, outside the map's lock: a new buffer
+    // waits until it is resident and mapped (`host.rs` `mapped`), and every
+    // thread that records a view would wait behind it.
+    let size = len.next_multiple_of(256);
+    let (buffer, data) = match take_spare_exact(size) {
+        Some(spare) => {
+            EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            spare
+        }
+        None => {
+            let (buffer, data) = host()?.shared_buffer(size)?;
+            crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+            EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            OWN_MADE.fetch_add(1, Ordering::Relaxed);
+            (buffer, data)
+        }
+    };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
-    EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
-    OWN_MADE.fetch_add(1, Ordering::Relaxed);
+    let mut made = Shadow::new(buffer, data, gpu, address, len);
+    made.exact = true;
+    let made = Arc::new(made);
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, map) = &mut *guard;
+    let now = *tick;
+    // Another thread may have made the same copy meanwhile: that one is
+    // used (and ours goes back to the spares when dropped, after the lock).
+    let shadow = map.entry((address, len)).or_insert_with(|| (made.clone(), now)).0.clone();
+    drop(guard);
     Some(shadow)
+}
+
+/// A buffer of an [`exact`] copy let go, kept to be used again, with its
+/// mapping: made anew, each was a committed buffer made resident and waited
+/// for until mapped (`host.rs` `shared_buffer`), some 450 a frame on a host
+/// without raw twins (the title's ring positions change every frame), where
+/// the copies' bytes are about 20 MB a frame.
+struct Spare(ID3D12Resource, *mut u8);
+// SAFETY: a D3D12 buffer (free-threaded) and the address its mapping has,
+// used by one copy at a time.
+unsafe impl Send for Spare {}
+
+/// The spares by buffer size, and their bytes.
+#[allow(clippy::type_complexity)]
+static EXACT_SPARE: Mutex<(u64, Option<std::collections::HashMap<u64, Vec<Spare>>>)> = Mutex::new((0, None));
+
+/// The most bytes the spares hold (`VICTORY_EXACT_SPARE_MB`, 256 unless
+/// set; `0` keeps none, as before).
+fn spare_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_EXACT_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256) << 20
+    })
+}
+
+/// When an [`exact`] copy is let go: its buffer is kept if nothing else
+/// holds it. A list holds the buffers it uses until its submission is
+/// buried (`host.rs` `RETIRED`), and so does what a descriptor slot showed,
+/// so a buffer held by the copy alone is done with on the card too.
+fn spare_exact(buffer: &ID3D12Resource, data: *mut u8) {
+    if data.is_null() || crate::host::references(buffer) != 1 {
+        return;
+    }
+    // SAFETY: a live buffer.
+    let size = unsafe { buffer.GetDesc() }.Width;
+    let mut spares = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if spares.0 + size > spare_most() {
+        return;
+    }
+    spares.0 += size;
+    spares.1.get_or_insert_with(Default::default).entry(size).or_default().push(Spare(buffer.clone(), data));
+}
+
+/// A kept buffer of `size` bytes, zeroed as a new one is (a copy's
+/// refresh fills only what its views ask for).
+fn take_spare_exact(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let Spare(buffer, data) = {
+        let mut spares = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let spare = spares.1.as_mut()?.get_mut(&size)?.pop()?;
+        spares.0 -= size;
+        spare
+    };
+    // SAFETY: the buffer's own mapping, `size` bytes, used by no one else.
+    unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+    Some((buffer, data))
 }
 
 /// Copies of single views' bytes made since the start.
@@ -5705,16 +5800,18 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, reused] = [0, 1, 2].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
     let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {:.1} more with a spare buffer, {kept} kept,          {} MB of spares",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        reused as f64 / frames,
+        EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).0 >> 20
     );
 }
 
