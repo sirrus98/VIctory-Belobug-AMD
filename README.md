@@ -3,6 +3,44 @@
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies.
 
+## This branch: Belobug's picture on NVIDIA (`port/coolfox-nv`)
+
+[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)
+at `cd8dfc0`, with the changes below for NVIDIA cards. Tested on one PC only:
+RTX 4090, Windows 11, `scripts\play.ps1` switches, diag build.
+
+| | Before | After |
+|---|---|---|
+| Frame time, world (4K output) | ~245 ms (4 fps) | 70-85 ms (12-14 fps) |
+| New buffers made for views' own copies | ~457 a frame | 0 (reused) |
+| Compute pipelines the driver refused | 7 | 0 |
+
+- **Views' own copies reuse their buffers** (`shadow.rs` `exact`). On a card
+  without raw descriptor twins (NVIDIA: its view heap is capped at 1,000,000),
+  every structured view off a 16-byte line gets a copy of its bytes. The
+  title's ring positions change every frame, so each copy was a new committed
+  buffer, made resident and waited for until mapped: ~1,800 waits and ~300 ms
+  of waiting a second. A copy's buffer now goes to a spare list when nothing
+  else holds it (`VICTORY_EXACT_SPARE_MB`, 256 by default; `0`: as before).
+- **cool_fox's wave32 recovery** in the shader translator, ported by hand from
+  [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox) (codec_d's
+  8cc31ab and f4b48ad): looped mask exchanges, lane-restored scalars, guarded
+  joins. The eye and skin transmission prefilter (`2da4beb386509b77`) now
+  runs. Its own `TRANSLATOR_VERSION` (1000001). Left out: the two programs
+  cool_fox widens by digest (its notes name a TDR risk) and
+  `SLOT_TABLE_STRIDES`.
+- cool_fox's voxel visibility shader fix (cbb00ee).
+- `VICTORY_RT_PASSES=0` drops the ray-tracing resolve and probe-activation
+  passes cool_fox leaves out while the structure builder is off. It is on by
+  default. With `VICTORY_AB=20,VICTORY_RT_PASSES` it flips live; one A/B run
+  measured about 7 ms a frame less.
+
+Known: six compute programs still do not run on NVIDIA (particle visibility,
+heap defrag, three water volumetrics, a VFX clip). Three `victory-shader` tests
+fail on this PC the same way as on Belobug's tree (DXIL PSV validation).
+`VICTORY_OUTPUT=1920x1080` with `VICTORY_RENDER_SCALE=1.0` gained only ~5%:
+the GPU load is not bound by pixels.
+
 ## The goal
 
 **A stable 30 fps or more without ray tracing, then as high a frame rate and as
