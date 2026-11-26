@@ -315,6 +315,33 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// Ray-tracing passes cool_fox (8cc31ab `left_out`) never makes while the
+/// structure builder is off: the resolve of the rays' hits
+/// (`CS_RaytracingResolve`, some 1,000 programs) and the screen probes' ray
+/// activation (`CS_ScreenProbes_ActivateRays`). With no structures their rays
+/// find nothing; the indirect light's stand-in (`crate::ambient`) is put in
+/// after `CS_ScreenProbes_TemporalResolve`, which still runs.
+#[cfg(windows)]
+fn of_rt_pass(shaders: &[Arc<Shader>]) -> bool {
+    let named = |name: &[u8]| {
+        shaders.iter().any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+    };
+    named(b"CS_RaytracingResolve") || named(b"CS_ScreenProbes_ActivateRays")
+}
+
+/// Whether a dispatch of `this` is dropped as one of [`of_rt_pass`]'s:
+/// `VICTORY_RT_PASSES=0` (on, they run, unless set so; live with
+/// `VICTORY_AB`), never while the structure builder is on
+/// (`VICTORY_BVH_BUILDER=1`).
+#[cfg(windows)]
+pub(crate) fn rt_pass_dropped(this: This) -> bool {
+    static BUILDER_ON: OnceLock<bool> = OnceLock::new();
+    !this.is_null()
+        && pipeline(this).rt_pass
+        && !*BUILDER_ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+        && !crate::toggled!("VICTORY_RT_PASSES")
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -429,6 +456,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of [`of_rt_pass`]'s.
+    #[cfg(windows)]
+    rt_pass: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -583,6 +613,8 @@ fn hand_out(
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
+    let rt_pass = of_rt_pass(&shaders);
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -596,6 +628,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        rt_pass,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
