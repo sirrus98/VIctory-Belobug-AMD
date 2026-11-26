@@ -31,9 +31,9 @@ RTX 4090, Windows 11, `scripts\play.ps1` switches, diag build.
   `SLOT_TABLE_STRIDES`.
 - cool_fox's voxel visibility shader fix (cbb00ee).
 - `VICTORY_RT_PASSES=0` drops the ray-tracing resolve and probe-activation
-  passes cool_fox leaves out while the structure builder is off. It is on by
-  default. With `VICTORY_AB=20,VICTORY_RT_PASSES` it flips live; one A/B run
-  measured about 7 ms a frame less.
+  passes cool_fox leaves out while the structure builder is off. `play.ps1`
+  sets it (without `-RayTracing`): one A/B run (`VICTORY_AB=20,VICTORY_RT_PASSES`)
+  measured about 7 ms a frame less, with no difference to the eye.
 
 Known: six compute programs still do not run on NVIDIA (particle visibility,
 heap defrag, three water volumetrics, a VFX clip). Three `victory-shader` tests
@@ -122,7 +122,7 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+something is wrong. `-RayTracing` turns the title's ray-traced indirect light on (on an RTX 4090 at 4K about 1-2 fps). On this branch the output is 4K unless `-Output 1920x1080` (or another of the title's sizes) says otherwise, and without `-RayTracing` the ray-tracing resolve and probe-activation passes are left out (`VICTORY_RT_PASSES=0`).
 
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
