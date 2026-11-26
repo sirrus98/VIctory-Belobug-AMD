@@ -26,7 +26,9 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 1;
+/// 1_000_001: port/coolfox-nv, cool_fox's wave32 recovery (its own number,
+/// so that a cache shared with Belobug's build keeps both translations).
+pub const TRANSLATOR_VERSION: u32 = 1_000_001;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
